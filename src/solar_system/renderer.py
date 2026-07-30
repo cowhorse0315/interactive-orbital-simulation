@@ -1,17 +1,31 @@
 import math
 import os
+from datetime import datetime, timedelta, timezone
 
 import vpython.no_notebook as _vp_nb  # gives access to websocketserving flag
-from vpython import canvas, sphere, curve, button, menu, vector, rate, wtext
+from vpython import canvas, sphere, curve, button, menu, vector, rate, wtext, mag
 
 from src.common.colors import PLANET_COLORS
 from src.solar_system.bodies import SOLAR_BODIES
 from src.solar_system.simulation import create_simulation
 
-_DOT_R   = 0.08   # uniform visual radius for all planets (AU, display only)
-_SUN_R   = 0.20
-_ORBIT_W = 0.004  # orbit curve tube radius (AU)
+_DOT_R   = 0.05   # uniform visual radius for all planets (display only)
+_SUN_R   = 0.15
+_ORBIT_W = 0.012  # orbit curve tube radius (display only)
 _N_PTS   = 300    # points sampled per orbit ellipse
+
+# Real semi-major axes span ~0.39 AU (Mercury) to ~39.5 AU (Pluto) — plotted at
+# true scale the inner planets collapse into an unreadable clump next to the
+# Sun while the outer planets sit far off in empty space, forcing constant
+# zooming. REBOUND still integrates the real physics in AU; only the on-screen
+# radial distance is compressed, via r_display = r_real ** _SCALE_POWER, so
+# every orbit is visible at once while planets stay in their correct order and
+# still get proportionally farther apart the farther out they are.
+_SCALE_POWER = 0.6
+
+
+def _display_r(r_real):
+    return r_real ** _SCALE_POWER if r_real > 0 else 0.0
 
 # Step size options — all converted to years (REBOUND time unit)
 _HR = 1 / (365.25 * 24)
@@ -41,10 +55,11 @@ def _rgb_to_vec(rgb):
 def _draw_orbit(a, e, inc_rad, col):
     orb = curve(color=col, radius=_ORBIT_W)
     for k in range(_N_PTS + 1):
-        theta = 2 * math.pi * k / _N_PTS
-        r     = a * (1 - e ** 2) / (1 + e * math.cos(theta))
-        x     = r * math.cos(theta)
-        y_op  = r * math.sin(theta)
+        theta  = 2 * math.pi * k / _N_PTS
+        r_real = a * (1 - e ** 2) / (1 + e * math.cos(theta))
+        r      = _display_r(r_real)
+        x      = r * math.cos(theta)
+        y_op   = r * math.sin(theta)
         orb.append(vector(x,
                           y_op * math.cos(inc_rad),
                           y_op * math.sin(inc_rad)))
@@ -58,9 +73,10 @@ def run():
         height=700,
         background=vector(0.05, 0.05, 0.12),
     )
-    scene.up      = vector(0, 0, 1)
-    scene.forward = vector(0, 1, -0.55).norm()
-    scene.range   = 45
+    scene.up      = vector(0.0, 0.0, 1.0)
+    scene.forward = vector(-0.9008433324969752, 0.22121188438357067, -0.3735593560643456)
+    scene.range   = 7.019265799395223
+    scene.center  = vector(0.7140790127193546, 0.23766724352000912, -1.581270791641464)
 
     sim = create_simulation()
 
@@ -71,8 +87,12 @@ def run():
     for body in SOLAR_BODIES[1:]:
         col = _rgb_to_vec(PLANET_COLORS[body["name"]])
         _draw_orbit(body["a"], body["e"], math.radians(body["inc"]), col)
-        dot = sphere(pos=vector(0, 0, 0), radius=_DOT_R, color=col)
-        planet_dots.append(dot)
+        pdot = sphere(pos=vector(0, 0, 0), radius=_DOT_R, color=col)
+        planet_dots.append(pdot)
+
+    # sim.t = 0 corresponds to this real UTC calendar date (see simulation.py),
+    # so the displayed date is just this plus the elapsed simulated time.
+    _epoch_date = datetime.now(timezone.utc).date()
 
     # ── State ─────────────────────────────────────────────────────────────
     state = {
@@ -85,18 +105,24 @@ def run():
     # ── Helpers ───────────────────────────────────────────────────────────
     def _update_positions():
         for i, dot in enumerate(planet_dots):
-            p = sim.particles[i + 1]
-            dot.pos = vector(p.x, p.y, p.z)
+            p        = sim.particles[i + 1]
+            real_pos = vector(p.x, p.y, p.z)
+            r_real   = mag(real_pos)
+            if r_real > 1e-9:
+                dot.pos = real_pos * (_display_r(r_real) / r_real)
+            else:
+                dot.pos = vector(0, 0, 0)
 
     def _update_display():
         t_yr = state["t"]
         lbl  = state["time_label"]
         if lbl is None:
             return
+        display_date = _epoch_date + timedelta(days=t_yr * 365.25)
         if abs(t_yr) < 1.0:
-            lbl.text = f"  t = {t_yr * 365.25:+.1f} d"
+            lbl.text = f"  {display_date.isoformat()} UTC  (t = {t_yr * 365.25:+.1f} d)"
         else:
-            lbl.text = f"  t = {t_yr:+.2f} yr"
+            lbl.text = f"  {display_date.isoformat()} UTC  (t = {t_yr:+.2f} yr)"
 
     def _seek(new_t):
         state["t"] = new_t
@@ -125,6 +151,11 @@ def run():
     def on_step_menu(m):
         state["step_size"] = _STEP_SIZES_YR[_STEP_LABELS.index(m.selected)]
 
+    # Free camera rotation is handled entirely by VPython's native, client-side
+    # mouse controls (no Python round-trip, hence perfectly smooth) — the local
+    # vpython_libraries/glow.min.js has been patched so plain left-drag rotates
+    # and right-drag pans (natively they're Ctrl+left-drag / shift+left-drag).
+
     # ── UI ────────────────────────────────────────────────────────────────
     scene.append_to_caption("\n\n")
     button(text=" ⏮ ", bind=on_step_back,  background=vector(0.25, 0.25, 0.25))
@@ -138,11 +169,16 @@ def run():
     button(text=" ⏭ ", bind=on_step_fwd,   background=vector(0.25, 0.25, 0.25))
     scene.append_to_caption("    Step: ")
     menu(choices=_STEP_LABELS, index=_DEFAULT_STEP_IDX, bind=on_step_menu)
-    state["time_label"] = wtext(text="  t = 0.0 d")
+    state["time_label"] = wtext(text="  ")
     scene.append_to_caption(
-        "\n\nDrag to rotate  |  Scroll to zoom  |  Right-drag to pan\n"
+        "\n\nLeft-drag to rotate  |  Scroll to zoom  |  Right-drag to pan\n"
         "Color scheme: Wong (2011) colorblind-safe palette"
     )
+
+    # Planets are otherwise left sitting at (0,0,0) until the first button
+    # press — show today's real starting positions immediately.
+    _update_positions()
+    _update_display()
 
     # ── Animation loop ─────────────────────────────────────────────────────
     # VPython sets _vp_nb.websocketserving = False in onClose() when the
@@ -152,5 +188,6 @@ def run():
         rate(60)
         if not _vp_nb.websocketserving:
             os._exit(0)
+
         if state["direction"] != 0:
             _seek(state["t"] + state["direction"] * state["step_size"])
