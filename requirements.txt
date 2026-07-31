@@ -1,3 +1,9 @@
 vpython
-rebound
+# cryptography>42.0.8 and cbor2>5.7.1 drop prebuilt macOS x86_64 (Intel) wheels,
+# forcing a from-source build that fails without a Rust toolchain + OpenSSL/pkg-config.
+cryptography<=42.0.8
+cbor2==5.7.1
+# rebound 5.1.0/5.1.1 ship a broken macOS x86_64 wheel (missing whfast512 GR corrector
+# symbol at dlopen time); 5.0.1 is the last known-good version on Intel Macs.
+rebound==5.0.1
 pytest
