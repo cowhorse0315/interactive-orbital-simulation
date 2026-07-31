@@ -1,10 +1,12 @@
 import math
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 
 import vpython.no_notebook as _vp_nb  # gives access to websocketserving flag
 from vpython import canvas, sphere, curve, button, menu, vector, rate, wtext, mag
 
+from scripts.patch_vpython_mouse_controls import patch_glow_mouse_controls
 from src.common.colors import PLANET_COLORS
 from src.solar_system.bodies import SOLAR_BODIES
 from src.solar_system.simulation import create_simulation
@@ -13,6 +15,9 @@ _DOT_R   = 0.05   # uniform visual radius for all planets (display only)
 _SUN_R   = 0.15
 _ORBIT_W = 0.012  # orbit curve tube radius (display only)
 _N_PTS   = 300    # points sampled per orbit ellipse
+
+_MIN_RANGE = 0.3   # zoom-in limit — close enough to see a planet without clipping through the Sun
+_MAX_RANGE = 25.0  # zoom-out limit — ~3.5x the initial view, keeps the system from shrinking to a speck
 
 # Real semi-major axes span ~0.39 AU (Mercury) to ~39.5 AU (Pluto) — plotted at
 # true scale the inner planets collapse into an unreadable clump next to the
@@ -67,6 +72,8 @@ def _draw_orbit(a, e, inc_rad, col):
 
 
 def run():
+    patch_glow_mouse_controls()
+
     scene = canvas(
         title="<b>Solar System Orbit Viewer</b>",
         width=1200,
@@ -79,6 +86,14 @@ def run():
     scene.center  = vector(0.7140790127193546, 0.23766724352000912, -1.581270791641464)
 
     sim = create_simulation()
+    # REBOUND's Simulation is not thread-safe. Button clicks are handled on a
+    # VPython executor thread while the animation loop below runs on the main
+    # thread — without this lock, e.g. clicking Step Back while Play Forward
+    # is running lets both threads call sim.integrate() concurrently, which
+    # REBOUND detects and aborts by raising KeyboardInterrupt (a BaseException,
+    # so it kills the websocket server thread outright instead of just failing
+    # the one call).
+    sim_lock = threading.Lock()
 
     sphere(pos=vector(0, 0, 0), radius=_SUN_R,
            color=vector(1.0, 0.9, 0.2), emissive=True)
@@ -125,9 +140,10 @@ def run():
             lbl.text = f"  {display_date.isoformat()} UTC  (t = {t_yr:+.2f} yr)"
 
     def _seek(new_t):
-        state["t"] = new_t
-        sim.integrate(state["t"])
-        _update_positions()
+        with sim_lock:
+            state["t"] = new_t
+            sim.integrate(state["t"])
+            _update_positions()
         _update_display()
 
     # ── Callbacks ─────────────────────────────────────────────────────────
@@ -152,9 +168,11 @@ def run():
         state["step_size"] = _STEP_SIZES_YR[_STEP_LABELS.index(m.selected)]
 
     # Free camera rotation is handled entirely by VPython's native, client-side
-    # mouse controls (no Python round-trip, hence perfectly smooth) — the local
-    # vpython_libraries/glow.min.js has been patched so plain left-drag rotates
-    # and right-drag pans (natively they're Ctrl+left-drag / shift+left-drag).
+    # mouse controls (no Python round-trip, hence perfectly smooth). Natively
+    # VPython requires Ctrl+left-drag to rotate (plain left-drag does nothing),
+    # which reads as a broken trackpad/OS bug — patch_glow_mouse_controls()
+    # above rewrites the installed glow.min.js so plain left-drag rotates and
+    # right-drag pans instead.
 
     # ── UI ────────────────────────────────────────────────────────────────
     scene.append_to_caption("\n\n")
@@ -188,6 +206,13 @@ def run():
         rate(60)
         if not _vp_nb.websocketserving:
             os._exit(0)
+
+        # Zoom (scroll/pinch) is handled client-side like rotate/pan, so clamp
+        # it here each tick rather than patching glow.min.js.
+        if scene.range < _MIN_RANGE:
+            scene.range = _MIN_RANGE
+        elif scene.range > _MAX_RANGE:
+            scene.range = _MAX_RANGE
 
         if state["direction"] != 0:
             _seek(state["t"] + state["direction"] * state["step_size"])
